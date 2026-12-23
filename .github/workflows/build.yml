@@ -1,0 +1,191 @@
+# Builds the frameworks, refuses them if any GPL code was linked in, and (when asked) publishes them with their source.
+name: Build VLCKit
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "What to build, as a list"
+        type: string
+        default: '["ios", "tvos", "macos"]'
+      release:
+        description: "Publish a release when every build passes"
+        type: boolean
+        default: false
+      runner:
+        description: "Mac image to build on"
+        type: string
+        default: macos-26
+      built_in:
+        description: "Number of an earlier run: check and pack its build instead of building again"
+        type: string
+        default: ""
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  recipe:
+    name: Check the recipe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checker tests
+        run: python3 -B -m unittest discover tests
+      - name: Patches apply
+        run: |
+          source versions.env
+          git config --global user.name check
+          git config --global user.email check@example.invalid
+          fetch() { git init -q "$1"; git -C "$1" fetch -q --depth 1 "$2" "$3"; git -C "$1" checkout -q FETCH_HEAD; }
+          fetch kit "$VLCKIT_REPO" "$VLCKIT_COMMIT"
+          fetch vlc https://code.videolan.org/videolan/vlc.git "$VLC_COMMIT"
+          git -C kit am "$PWD"/patches/vlckit/*.patch
+          cp patches/vlc/*.patch kit/libvlc/patches/
+          git -C vlc am -q "$PWD"/kit/libvlc/patches/*.patch
+
+  build:
+    name: ${{ matrix.platform }}
+    needs: recipe
+    if: inputs.built_in == ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | grep -viE 'beta|_rc' | sort -V | tail -n 1 || true)
+          [ -n "$XCODE_APP" ] || { echo "::error::No Xcode 26 or newer on this runner."; exit 1; }
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+
+      - name: GNU make
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install make
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/w"
+          scripts/build.sh ${{ matrix.platform }} "$RUNNER_TEMP/w" > "$RUNNER_TEMP/w/build.log" 2>&1 || {
+            grep -nE "error:|Error [0-9]|\*\*\*" "$RUNNER_TEMP/w/build.log" | tail -40
+            tail -80 "$RUNNER_TEMP/w/build.log"
+            exit 1
+          }
+
+      # Everything the next job needs, so that it can run again without building again.
+      - name: Save the build
+        id: save
+        if: ${{ !cancelled() }}
+        run: |
+          sudo tar -C / --exclude='*/extras/tools' --zstd -cf work-${{ matrix.platform }}.tar.zst "${RUNNER_TEMP#/}/w"
+          ls -lh work-*.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.save.outcome == 'success' }}
+        with:
+          name: work-${{ matrix.platform }}
+          path: work-${{ matrix.platform }}.tar.zst
+          compression-level: 0
+          retention-days: 14
+
+  check:
+    name: Check licences and pack ${{ matrix.platform }}
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result != 'skipped' || inputs.built_in != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: work-${{ matrix.platform }}
+          run-id: ${{ inputs.built_in || github.run_id }}
+          github-token: ${{ github.token }}
+
+      # At the same place as on the Mac: the build folders hold full paths.
+      - name: Unpack the build
+        run: |
+          sudo tar -C / --zstd -xf work-${{ matrix.platform }}.tar.zst
+          rm work-${{ matrix.platform }}.tar.zst
+          sudo chown -R "$USER" /Users
+          echo "W=$(ls -d /Users/runner/work/*/w)" >> "$GITHUB_ENV"
+
+      - name: Reject GPL code
+        run: |
+          mkdir -p out
+          VLC="$W/VLCKit/libvlc/vlc"
+          status=0
+          check() { # contrib folder, build folder, part of the linker map's name
+            map=$(ls "$W"/maps/*.txt | grep -i -- "$3")
+            python3 scripts/check_licences.py \
+              --contrib "$VLC/contrib/$1" \
+              --vlc "$VLC" --vlc-build "$VLC/build-$2" --install "$VLC/install-$2" \
+              --kit "$W/VLCKit" "$map" | tee -a out/licences-${{ matrix.platform }}.txt || status=1
+          }
+          both() { check "$1OS-aarch64" "$1OS/arm64" os-arm64; check "$1Simulator-aarch64" "$1Simulator/arm64" simulator-arm64; }
+          case ${{ matrix.platform }} in
+            ios) both iPhone ;;
+            tvos) both AppleTV ;;
+            macos) check MacOSX-aarch64 MacOSXOS/arm64 macosx-arm64; check MacOSX-x86_64 MacOSXOS/x86_64 macosx-x86_64 ;;
+          esac
+          exit $status
+
+      - name: Package with source
+        run: scripts/package.sh ${{ matrix.platform }} "$W" out
+
+      - name: Keep the build log and linker maps
+        if: always()
+        run: tar -C "$W" -czf out/maps-${{ matrix.platform }}.tar.gz --exclude='*.a' build.log maps || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.platform }}
+          path: out/
+          compression-level: 0
+
+  release:
+    name: Publish
+    if: ${{ !cancelled() && inputs.release && needs.check.result == 'success' }}
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: "{ios,tvos,macos}"
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source versions.env
+          TAG="$VLCKIT_VERSION-gplfree.$BUILD_REVISION"
+          cat out/*.sha256
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "VLCKit $TAG" \
+            --notes "VLCKit $VLCKIT_VERSION built without GPL code, with the complete source for each framework." \
+            out/*.tar.xz out/*.sha256 out/licences-*.txt
